@@ -162,58 +162,66 @@ AcceptLanguage.negotiate("de-1996, de;q=0.9", [:"de-CH-1996", :"de-CH"])
 # => :"de-CH-1996"
 ```
 
-## Integration examples
+## Integration with Phoenix
 
-### Plug
+Create a module plug that negotiates the locale from the `Accept-Language`
+header and configures Gettext for the current request.
 
-```elixir
-defmodule MyApp.Plug.Locale do
-  @behaviour Plug
-
-  @available_locales [:en, :fr, :de]
-  @default_locale :en
-
-  @impl true
-  def init(opts), do: opts
-
-  @impl true
-  def call(conn, _opts) do
-    locale =
-      conn
-      |> Plug.Conn.get_req_header("accept-language")
-      |> List.first()
-      |> AcceptLanguage.negotiate(@available_locales)
-      |> Kernel.||(@default_locale)
-
-    Plug.Conn.assign(conn, :locale, locale)
-  end
-end
-```
-
-### Phoenix
+Place the file in `lib/my_app_web/plugs/locale.ex`:
 
 ```elixir
-defmodule MyAppWeb.SetLocalePlug do
+defmodule MyAppWeb.Plugs.Locale do
   import Plug.Conn
 
-  @available_locales Gettext.known_locales(MyAppWeb.Gettext) |> Enum.map(&String.to_atom/1)
-  @default_locale Gettext.get_locale(MyAppWeb.Gettext) |> String.to_atom()
+  @locales Gettext.known_locales(MyAppWeb.Gettext) |> Enum.map(&String.to_atom/1)
 
-  def init(opts), do: opts
+  def init(default), do: default
 
-  def call(conn, _opts) do
+  def call(conn, default) do
     locale =
       conn
       |> get_req_header("accept-language")
       |> List.first()
-      |> AcceptLanguage.negotiate(@available_locales)
-      |> Kernel.||(@default_locale)
+      |> negotiate(default)
 
     Gettext.put_locale(MyAppWeb.Gettext, Atom.to_string(locale))
-    assign(conn, :locale, locale)
+    assign(conn, :locale, Atom.to_string(locale))
+  end
+
+  defp negotiate(nil, default), do: default
+
+  defp negotiate(header, default) do
+    case AcceptLanguage.negotiate(header, @locales) do
+      nil -> default
+      locale -> locale
+    end
   end
 end
 ```
+
+Then add it to the `:browser` pipeline in `lib/my_app_web/router.ex`:
+
+```elixir
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  plug :fetch_live_flash
+  plug :put_root_layout, html: {MyAppWeb.Layouts, :root}
+  plug :protect_from_forgery
+  plug :put_secure_browser_headers
+  plug MyAppWeb.Plugs.Locale, :en
+end
+```
+
+The default locale (`:en`) is passed as argument and used when the
+header is absent or matches none of the known locales. The list of
+supported locales is derived from Gettext at compile time, so adding
+a new translation automatically makes it available for negotiation.
+
+> **Note:** This plug does not depend on Phoenix — it uses only
+> `Plug.Conn` and can be used in any Plug-based application. Remove
+> the `Gettext.put_locale/2` call if your application does not use
+> Gettext.
 
 ## Standards compliance
 
