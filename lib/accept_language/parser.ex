@@ -68,6 +68,8 @@ defmodule AcceptLanguage.Parser do
   # arrives as ";q=0.8" and matches this pattern.
   @quality_separator ";q="
 
+  # @quality_separator_len byte_size(@quality_separator)
+
   # Maximum number of language ranges to process from a single header.
   # Real-world browsers send 2–10 ranges; 50 is generous while bounding
   # the cost of sorting (O(n log n)) and matching (O(p × a)) against
@@ -245,15 +247,13 @@ defmodule AcceptLanguage.Parser do
 
   # Parses a single comma-separated entry (e.g., "en-us;q=0.8" or "fr").
   #
-  # Uses `:binary.match/2` with the pre-compiled `@quality_separator`
-  # pattern to locate the ";q=" delimiter. This avoids the list allocation
-  # that `String.split/3` produces (`[tag, quality_str]`) and instead
-  # extracts sub-binaries directly via `binary_part/3`, which shares
-  # memory with the original binary (no copy).
+  # Func `match_quality_separator/2` locates ";q=" via a single-pass binary
+  # scan. On a match, `binary_part/3` extracts sub-binaries that share
+  # memory with original binary (no copy).
   @spec parse_entry(String.t()) :: {:ok, String.t(), non_neg_integer()} | :skip
   defp parse_entry(entry) do
-    case :binary.match(entry, @quality_separator) do
-      {pos, 3} ->
+    case match_quality_separator(entry, 0) do
+      {:found, pos} ->
         tag = binary_part(entry, 0, pos)
         quality_str = binary_part(entry, pos + 3, byte_size(entry) - pos - 3)
         parse_range_with_quality(tag, quality_str)
@@ -262,6 +262,18 @@ defmodule AcceptLanguage.Parser do
         if valid_range?(entry), do: {:ok, entry, @default_quality}, else: :skip
     end
   end
+
+  # Scans for the ";q=" delimiter and returns its starting byte offset.
+  #
+  # For a 3-byte needle this works faster then :binary.match/2` with a pre-compiled pattern.
+  @spec match_quality_separator(binary(), non_neg_integer()) ::
+          {:found, non_neg_integer()} | :nomatch
+  defp match_quality_separator(<<@quality_separator, _::binary>>, pos), do: {:found, pos}
+
+  defp match_quality_separator(<<_, rest::binary>>, pos),
+    do: match_quality_separator(rest, pos + 1)
+
+  defp match_quality_separator(<<>>, _pos), do: :nomatch
 
   # Validates the language range and its associated quality value.
   # Returns `:skip` if either component is invalid.
