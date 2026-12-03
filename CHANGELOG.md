@@ -19,7 +19,7 @@ vectors.
   so Gettext locales can be passed without converting them to atoms.
 - `SPECIFICATION.md`, the normative description of the behavior, and
   `test/vectors.tsv`, the test vectors shared by every implementation.
-- The `AcceptLanguage.langtag/0` type.
+- The `t:AcceptLanguage.langtag/0` type.
 - Doctests are now executed by the test suite.
 - ex_doc configuration in `mix.exs`; `CHANGELOG.md` and `SPECIFICATION.md` are
   shipped in the Hex package.
