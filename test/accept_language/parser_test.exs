@@ -5,393 +5,196 @@ defmodule AcceptLanguage.ParserTest do
 
   alias AcceptLanguage.Parser
 
-  # Tests for the Accept-Language header parser.
-  #
-  # The Parser returns an ordered list of {downcased_tag, quality} tuples
-  # where quality is an integer 0–1000. List order preserves declaration
-  # order from the original header.
-  #
-  # See: https://www.rfc-editor.org/rfc/rfc7231#section-5.3.5
-  # See: https://www.rfc-editor.org/rfc/rfc7231#section-5.3.1
-  # See: https://www.rfc-editor.org/rfc/rfc4647#section-2.1
+  doctest Parser
 
-  # ---------------------------------------------------------------------------
-  # Edge cases
-  # ---------------------------------------------------------------------------
+  # Unit tests for the internal representation produced by the parser:
+  # `%{range => {quality, position}}`. See Section 3 of SPECIFICATION.md.
 
-  describe "edge cases" do
-    test "nil input returns empty list" do
-      assert Parser.parse(nil) == []
-    end
-
-    test "empty string returns empty list" do
-      assert Parser.parse("") == []
-    end
-
-    test "excessive spaces are handled correctly" do
-      assert Parser.parse("  en-US  ;  q=0.8  ,  fr  ;  q=0.7  ") == [
-               {"en-us", 800},
-               {"fr", 700}
-             ]
-    end
-
-    test "horizontal tabs are stripped per RFC 7230 Section 3.2.3 OWS" do
-      assert Parser.parse("en-US\t;\tq=0.8\t,\tfr\t;\tq=0.7") == [
-               {"en-us", 800},
-               {"fr", 700}
-             ]
-    end
-
-    test "mixed spaces and tabs are stripped" do
-      assert Parser.parse(" \ten-US \t; \tq=0.8 ,\t fr ; q=0.7\t") == [
-               {"en-us", 800},
-               {"fr", 700}
-             ]
-    end
-
-    test "malformed ranges are ignored" do
-      assert Parser.parse(";q=0.8, fr;q=0.7, ;q=0.6, en-US") == [
-               {"fr", 700},
-               {"en-us", 1000}
-             ]
-    end
-
-    test "uppercase Q parameter is handled correctly" do
-      assert Parser.parse("en-US;Q=0.8, fr;Q=0.7") == [
-               {"en-us", 800},
-               {"fr", 700}
-             ]
+  describe "absent or empty field" do
+    test "yields no ranges" do
+      assert Parser.parse(nil) == %{}
+      assert Parser.parse("") == %{}
+      assert Parser.parse(" \t ") == %{}
+      assert Parser.parse(",, ,") == %{}
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Valid quality values
-  # ---------------------------------------------------------------------------
-
-  describe "valid quality values" do
-    # RFC 7231 Section 5.3.1:
-    #   qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
-
-    test "full decimal notation" do
-      assert Parser.parse("en-US;q=0.8, fr;q=0.123, de;q=1.0") == [
-               {"en-us", 800},
-               {"fr", 123},
-               {"de", 1000}
-             ]
+  describe "ranges" do
+    test "are lowercased" do
+      assert Parser.parse("EN-us, ZH-Hant-TW") == %{
+               "en-us" => {1000, 0},
+               "zh-hant-tw" => {1000, 1}
+             }
     end
 
-    test "implicit quality value defaults to 1.0" do
-      assert Parser.parse("en-US, fr;q=0.8") == [
-               {"en-us", 1000},
-               {"fr", 800}
-             ]
+    test "include the wildcard" do
+      assert Parser.parse("*") == %{"*" => {1000, 0}}
+      assert Parser.parse("fr, *;q=0.5") == %{"fr" => {1000, 0}, "*" => {500, 1}}
     end
 
-    test "zero quality value is preserved" do
-      # RFC 7231 Section 5.3.1: "a value of 0 means 'not acceptable'"
-      assert Parser.parse("en-US;q=0.8, fr;q=0, de;q=0.7") == [
-               {"en-us", 800},
-               {"fr", 0},
-               {"de", 700}
-             ]
+    test "accept 1 to 8 letters, then subtags of 1 to 8 letters or digits" do
+      for range <- ~w(a abcdefgh en-a en-abcdefgh de-ch-1996 es-419 sl-rozaj-biske x-1-2-3) do
+        assert Parser.parse(range) == %{range => {1000, 0}}
+      end
     end
 
-    test "multiple zero quality values are preserved" do
-      assert Parser.parse("en-US;q=0.8, fr;q=0, de;q=0, it;q=0.7") == [
-               {"en-us", 800},
-               {"fr", 0},
-               {"de", 0},
-               {"it", 700}
-             ]
-    end
-
-    test "boundary values are accepted" do
-      assert Parser.parse("en;q=0, fr;q=0.001, de;q=0.999, it;q=1, ja;q=1.000") == [
-               {"en", 0},
-               {"fr", 1},
-               {"de", 999},
-               {"it", 1000},
-               {"ja", 1000}
-             ]
+    test "reject everything else" do
+      for range <-
+            ~w(abcdefghi en-abcdefghi 123 e1 1en en--us -en en- en_us en.us en* ** *-en en-*) do
+        assert Parser.parse(range) == %{}
+      end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Invalid quality values
-  # ---------------------------------------------------------------------------
-
-  describe "invalid quality values" do
-    test "value greater than 1 is rejected" do
-      assert Parser.parse("en-US;q=1.1, fr;q=0.8") == [{"fr", 800}]
+  describe "quality values" do
+    test "default to 1000" do
+      assert Parser.parse("en") == %{"en" => {1000, 0}}
     end
 
-    test "too many decimal places is rejected" do
-      # RFC 7231 Section 5.3.1: maximum of 3 decimal places
-      assert Parser.parse("en-US;q=0.8888, fr;q=0.8") == [{"fr", 800}]
+    test "are scaled to integers from 0 to 1000" do
+      for {qvalue, quality} <- [
+            {"0", 0},
+            {"0.", 0},
+            {"0.0", 0},
+            {"0.00", 0},
+            {"0.000", 0},
+            {"0.001", 1},
+            {"0.01", 10},
+            {"0.1", 100},
+            {"0.12", 120},
+            {"0.123", 123},
+            {"0.5", 500},
+            {"0.50", 500},
+            {"0.500", 500},
+            {"0.999", 999},
+            {"1", 1000},
+            {"1.", 1000},
+            {"1.0", 1000},
+            {"1.00", 1000},
+            {"1.000", 1000}
+          ] do
+        assert Parser.parse("en;q=" <> qvalue) == %{"en" => {quality, 0}}
+      end
     end
 
-    test "negative value is rejected" do
-      assert Parser.parse("en-US;q=-0.8, fr;q=0.8") == [{"fr", 800}]
+    test "accept an uppercase Q" do
+      assert Parser.parse("en;Q=0.5") == %{"en" => {500, 0}}
     end
 
-    test "malformed format is rejected" do
-      assert Parser.parse("en-US;q=1., fr;q=0.8, de;q=01.0") == [{"fr", 800}]
-    end
-
-    test "shorthand notation is rejected per RFC 7231 Section 5.3.1" do
-      # RFC 7231 requires: qvalue = ("0" ["." 0*3DIGIT]) | ("1" ["." 0*3("0")])
-      # Shorthand ".8" is not valid; must be "0.8"
-      assert Parser.parse("en-US;q=.8, fr;q=.123, de;q=1") == [{"de", 1000}]
-    end
-
-    test "mix of valid and invalid values keeps only valid entries" do
-      # en-GB;q=1.5 invalid (>1), en;q=.7 invalid (shorthand),
-      # fr;q=0.8888 invalid (>3 decimals)
-      assert Parser.parse("da;q=1.0, en-GB;q=1.5, en;q=.7, fr;q=0.8888, de;q=0.9") == [
-               {"da", 1000},
-               {"de", 900}
-             ]
-    end
-
-    test "1.x values where x is not all zeros are rejected" do
-      assert Parser.parse("en;q=1.001, fr;q=1.1, de;q=0.8") == [{"de", 800}]
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Wildcards
-  # ---------------------------------------------------------------------------
-
-  describe "wildcards" do
-    # RFC 4647 Section 2.1: The wildcard "*" is a valid basic language range
-
-    test "wildcard with regular entries" do
-      assert Parser.parse("fr, fr-CH;q=0.9, en;q=0.8, de;q=0.7, *;q=0.5") == [
-               {"fr", 1000},
-               {"fr-ch", 900},
-               {"en", 800},
-               {"de", 700},
-               {"*", 500}
-             ]
-    end
-
-    test "wildcard alone gets default quality" do
-      assert Parser.parse("*") == [{"*", 1000}]
-    end
-
-    test "wildcard with zero quality" do
-      assert Parser.parse("en, *;q=0") == [
-               {"en", 1000},
-               {"*", 0}
-             ]
+    test "are rejected with their element when invalid" do
+      for qvalue <- ~w(1.001 1.5 2 10 0.1234 1.0000 -0.5 +1 .5 01 00.5 0.5x 1e0 0x1) ++ [""] do
+        assert Parser.parse("en;q=" <> qvalue) == %{}
+      end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Regex special characters (security)
-  # ---------------------------------------------------------------------------
-
-  describe "regex special characters" do
-    # These tests ensure the parser safely handles potentially malicious input
-
-    test "dot star pattern is rejected" do
-      assert Parser.parse(".*") == []
-    end
-
-    test "dot in tag is rejected" do
-      assert Parser.parse("en.US") == []
-    end
-
-    test "capturing group is rejected" do
-      assert Parser.parse("(en)") == []
-    end
-
-    test "character class is rejected" do
-      assert Parser.parse("[a-z]") == []
-    end
-
-    test "alternation is rejected" do
-      assert Parser.parse("en|fr") == []
-    end
-
-    test "mixed valid and invalid ranges keeps only valid ranges" do
-      assert Parser.parse("en, .*;q=0.8, fr;q=0.7") == [
-               {"en", 1000},
-               {"fr", 700}
-             ]
+  describe "parameters" do
+    test "other than a single weight invalidate the element" do
+      for element <- ~w(en; en;q en;level=1 en;q=0.5; en;q=0.5;q=0.9 en;;q=0.5 en;level=1;q=0.5) do
+        assert Parser.parse(element) == %{}
+      end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Field size limit (denial-of-service protection)
-  # ---------------------------------------------------------------------------
+  describe "whitespace" do
+    test "is optional around elements, ranges and the semicolon" do
+      assert Parser.parse(" en \t;\t q=0.5 ,\tfr\t") == %{"en" => {500, 0}, "fr" => {1000, 1}}
+    end
+
+    test "is not allowed inside a range or a weight" do
+      for element <- ["e n", "en -us", "en- us", "en;q =0.5", "en;q= 0.5", "en;q=0 .5"] do
+        assert Parser.parse(element) == %{}
+      end
+    end
+
+    test "is limited to space and horizontal tab" do
+      for byte <- [?\n, ?\r, 0x0B, 0x0C, 0x00] do
+        assert Parser.parse(<<byte, "en">>) == %{}
+        assert Parser.parse(<<"en", byte>>) == %{}
+      end
+
+      assert Parser.parse("\u00A0en") == %{}
+    end
+  end
+
+  describe "positions" do
+    test "count valid and invalid elements, not empty ones" do
+      assert Parser.parse("en, 123, , fr,, de;q=2, ja") ==
+               %{"en" => {1000, 0}, "fr" => {1000, 2}, "ja" => {1000, 4}}
+    end
+  end
+
+  describe "repeated ranges" do
+    test "retain an exclusion, wherever it is" do
+      assert Parser.parse("en;q=0, en") == %{"en" => {0, 0}}
+      assert Parser.parse("en, en;q=0") == %{"en" => {0, 1}}
+      assert Parser.parse("en;q=0.5, en;q=0, en") == %{"en" => {0, 1}}
+      assert Parser.parse("*, *;q=0") == %{"*" => {0, 1}}
+    end
+
+    test "retain the first exclusion" do
+      assert Parser.parse("en;q=0, en;q=0.0") == %{"en" => {0, 0}}
+    end
+
+    test "otherwise retain the highest quality" do
+      assert Parser.parse("en;q=0.5, en;q=0.9") == %{"en" => {900, 1}}
+      assert Parser.parse("en;q=0.9, en;q=0.5") == %{"en" => {900, 0}}
+    end
+
+    test "retain the earliest occurrence of the highest quality" do
+      assert Parser.parse("en;q=0.9, fr, EN;q=0.9") == %{"en" => {900, 0}, "fr" => {1000, 1}}
+    end
+  end
 
   describe "field size limit" do
-    # The parser rejects fields exceeding 4096 bytes to prevent processing
-    # adversarially large headers.
+    test "a field of 4096 bytes is parsed" do
+      field = "en" <> String.duplicate(" ", 4094)
 
-    test "accepts a field at the size limit" do
-      # Build a valid header just under 4096 bytes
-      header = String.duplicate("en,", 1364) <> "fr"
-      assert byte_size(header) <= 4096
-      assert Parser.parse(header) != []
+      assert byte_size(field) == 4096
+      assert Parser.parse(field) == %{"en" => {1000, 0}}
     end
 
-    test "rejects a field exceeding the size limit" do
-      header = String.duplicate("a", 4097)
-      assert Parser.parse(header) == []
-    end
-
-    test "rejects a very large field" do
-      header = String.duplicate("en, ", 2000)
-      assert byte_size(header) > 4096
-      assert Parser.parse(header) == []
+    test "a field of 4097 bytes yields no ranges" do
+      assert Parser.parse("en" <> String.duplicate(" ", 4095)) == %{}
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Range cap (denial-of-service protection)
-  # ---------------------------------------------------------------------------
+  describe "element limit" do
+    test "only the first 50 elements are considered" do
+      ranges = Enum.map(1..60, &"aa-#{&1}")
+      parsed = ranges |> Enum.join(",") |> Parser.parse()
 
-  describe "range cap" do
-    # The parser limits the number of entries to @max_ranges (50) to bound
-    # CPU and memory consumption on adversarial inputs.
+      assert map_size(parsed) == 50
 
-    # Generates a valid 2-letter language tag from an index (0 → "aa", 1 → "ab", …)
-    defp tag_at(i), do: <<div(i, 26) + ?a, rem(i, 26) + ?a>>
-
-    test "accepts up to 50 entries" do
-      header = Enum.map_join(0..49, ", ", fn i -> "#{tag_at(i)};q=0.5" end)
-      result = Parser.parse(header)
-      assert length(result) == 50
-    end
-
-    test "discards entries beyond the cap" do
-      header = Enum.map_join(0..59, ", ", fn i -> "#{tag_at(i)};q=0.5" end)
-      result = Parser.parse(header)
-      assert length(result) == 50
-    end
-
-    test "preserves declaration order of retained entries" do
-      # With 55 entries and a cap of 50, the tokenizer returns all 55 in
-      # reverse order; Enum.take(50) keeps the last 50 declared (indices
-      # 5–54); the reduce reverses them back to declaration order.
-      header = Enum.map_join(0..54, ", ", fn i -> "#{tag_at(i)};q=0.5" end)
-      result = Parser.parse(header)
-      {first_tag, _} = List.first(result)
-      {last_tag, _} = List.last(result)
-      assert first_tag == "af"
-      assert last_tag == "cc"
+      assert parsed ==
+               ranges
+               |> Enum.take(50)
+               |> Enum.with_index()
+               |> Map.new(fn {r, i} -> {r, {1000, i}} end)
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # RFC 4647 Section 2.1 Basic Language Range syntax
-  # ---------------------------------------------------------------------------
-
-  describe "RFC 4647 Section 2.1 Basic Language Range syntax" do
-    # language-range = (1*8ALPHA *("-" 1*8alphanum)) / "*"
-    # alphanum       = ALPHA / DIGIT
-
-    test "variant subtags with numbers" do
-      assert Parser.parse("de-CH-1996;q=0.9, de-CH;q=0.8") == [
-               {"de-ch-1996", 900},
-               {"de-ch", 800}
-             ]
-    end
-
-    test "4-letter script subtags" do
-      assert Parser.parse("zh-Hans-CN, zh-Hant-TW;q=0.9") == [
-               {"zh-hans-cn", 1000},
-               {"zh-hant-tw", 900}
-             ]
-    end
-
-    test "dialect variant subtags" do
-      assert Parser.parse("sl-IT-nedis;q=0.8, sl-nedis;q=0.7, sl;q=0.6") == [
-               {"sl-it-nedis", 800},
-               {"sl-nedis", 700},
-               {"sl", 600}
-             ]
-    end
-
-    test "year-based variant subtags" do
-      # 1996 = German orthography reform, 1901 = traditional orthography
-      assert Parser.parse("de-1996, de-1901;q=0.5") == [
-               {"de-1996", 1000},
-               {"de-1901", 500}
-             ]
-    end
-
-    test "UN M.49 numeric region codes" do
-      # 419 = Latin America and the Caribbean
-      assert Parser.parse("es-419;q=0.9, es;q=0.8") == [
-               {"es-419", 900},
-               {"es", 800}
-             ]
-    end
-
-    test "subtag exceeding 8 characters is rejected" do
-      assert Parser.parse("en-verylongsubtag") == []
-    end
-
-    test "primary subtag exceeding 8 characters is rejected" do
-      assert Parser.parse("verylongprimary-US") == []
-    end
-
-    test "primary subtag containing digits is rejected" do
-      # Primary subtag must be ALPHA only
-      assert Parser.parse("e2-US") == []
-    end
-
-    test "numeric primary subtag is rejected" do
-      assert Parser.parse("123-US") == []
-    end
-
-    test "empty subtag (double hyphen) is rejected" do
-      assert Parser.parse("en--US") == []
-    end
-
-    test "single character primary subtag is accepted" do
-      assert Parser.parse("a") == [{"a", 1000}]
-    end
-
-    test "8 character primary subtag is accepted (maximum allowed)" do
-      assert Parser.parse("abcdefgh") == [{"abcdefgh", 1000}]
+  describe "argument type" do
+    test "raises ArgumentError for anything but a string or nil" do
+      for field <- [42, :en, ["en"], %{}] do
+        assert_raise ArgumentError, fn -> Parser.parse(field) end
+      end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Input type validation
-  # ---------------------------------------------------------------------------
+  describe "arbitrary bytes" do
+    test "never raise and only yield valid ranges" do
+      :rand.seed(:exsss, {4, 5, 6})
 
-  describe "input type validation" do
-    test "raises ArgumentError for integer" do
-      assert_raise ArgumentError, fn -> Parser.parse(42) end
-    end
+      for _ <- 1..2_000 do
+        field = :rand.bytes(:rand.uniform(64))
 
-    test "raises ArgumentError for list" do
-      assert_raise ArgumentError, fn -> Parser.parse(["en"]) end
-    end
-
-    test "raises ArgumentError for atom" do
-      assert_raise ArgumentError, fn -> Parser.parse(:en) end
-    end
-
-    test "raises ArgumentError for map" do
-      assert_raise ArgumentError, fn -> Parser.parse(%{en: 1}) end
-    end
-
-    test "accepts a string" do
-      Parser.parse("en")
-    end
-
-    test "accepts nil" do
-      Parser.parse(nil)
-    end
-
-    test "accepts an empty string" do
-      Parser.parse("")
+        for {range, {quality, position}} <- Parser.parse(field) do
+          assert range =~ ~r/\A(?:\*|[a-z]{1,8}(?:-[a-z0-9]{1,8})*)\z/
+          assert quality in 0..1000
+          assert position in 0..49
+        end
+      end
     end
   end
 end

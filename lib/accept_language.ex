@@ -2,139 +2,117 @@
 
 defmodule AcceptLanguage do
   @moduledoc """
-  A lightweight, zero-dependency Elixir library for parsing the `Accept-Language`
-  HTTP header field as defined in RFC 7231 Section 5.3.5, with full support for
-  BCP 47 language tags.
+  Negotiates a language from the `Accept-Language` HTTP header field
+  ([RFC 9110 Section 12.5.4](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.4)).
 
-  ## Purpose
+  `negotiate/2` takes the value of the header and the languages your
+  application supports, and returns the supported language the user prefers:
 
-  The `Accept-Language` request header field is sent by user agents to indicate
-  the set of natural languages preferred in the response. This library parses
-  that header and matches the user's language preferences against your
-  application's available languages, respecting quality values, wildcards,
-  exclusions, and the Basic Filtering matching scheme defined in RFC 4647.
+      iex> AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", [:en, :da])
+      :da
 
-  ## Standards compliance
+      iex> AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", ["en", "fr"])
+      "en"
 
-  This implementation conforms to:
+      iex> AcceptLanguage.negotiate("ja, zh;q=0.9", [:en, :fr])
+      nil
 
-    * [RFC 7231 Section 5.3.5](https://www.rfc-editor.org/rfc/rfc7231#section-5.3.5) —
-      Accept-Language header field definition
-    * [RFC 7231 Section 5.3.1](https://www.rfc-editor.org/rfc/rfc7231#section-5.3.1) —
-      Quality values (qvalues) syntax
-    * [RFC 4647 Section 2.1](https://www.rfc-editor.org/rfc/rfc4647#section-2.1) —
-      Basic Language Range syntax
-    * [RFC 4647 Section 3.3.1](https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1) —
-      Basic Filtering matching scheme
-    * [BCP 47](https://www.rfc-editor.org/info/bcp47) —
-      Tags for Identifying Languages
+  The library has no dependencies, keeps no state, and never turns a part of
+  the header into an atom.
 
-  > RFC 7231 obsoletes RFC 2616 (the original HTTP/1.1 specification).
-  > The `Accept-Language` header behavior remains unchanged, ensuring full
-  > backward compatibility.
+  ## Rules
 
-  ## Usage
+    * **Matching.** A language range matches a tag it equals, or that it
+      prefixes at a hyphen: `en` matches `en` and `en-US`, not `eng`
+      (Basic Filtering,
+      [RFC 4647 Section 3.3.1](https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1)).
+      The comparison ignores case. `*` matches every tag.
+    * **Quality.** When several ranges match a tag, the longest one decides
+      its quality value, so that a specific range overrides a general one.
+      `*` is the shortest range.
+    * **Exclusion.** A tag with a quality of `0`, or that no range matches,
+      is never returned.
+    * **Selection.** The tag with the highest quality wins. Ties go to the
+      range declared first in the header, then to the tag listed first in
+      the available languages.
 
-      AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", [:en, :da])
-      # => :da
+  For example:
 
-  ## Quality values
+      iex> AcceptLanguage.negotiate("en-US, en;q=0", [:"en-GB", :"en-US"])
+      :"en-US"
 
-  Quality values (q-values) indicate relative preference, ranging from `0`
-  (not acceptable) to `1` (most preferred). When omitted, the default is `1`.
+      iex> AcceptLanguage.negotiate("*, en;q=0", [:en, :fr])
+      :fr
 
-      AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", [:en, :da])
-      # => :da  (q=1 beats q=0.8)
+      iex> AcceptLanguage.negotiate("fr;q=0.8, en;q=0.8", [:en, :fr])
+      :fr
 
-      AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", [:en, :"en-GB"])
-      # => :"en-GB"  (q=0.8 beats q=0.7)
+  ## Robustness
 
-  ## Basic Filtering
+  The header is sent by the client, so it is handled as untrusted bytes:
 
-  A language range matches a language tag if it exactly equals the tag, or if
-  it exactly equals a prefix of the tag such that the first character following
-  the prefix is `-`:
+    * an element that does not follow the grammar (an invalid range, an
+      invalid quality value, whitespace where none is allowed) is ignored,
+      and the rest of the header is still used;
+    * a header longer than 4096 bytes is treated as absent;
+    * only the first 50 elements of a header are considered.
 
-      AcceptLanguage.negotiate("zh", [:"zh-TW"])
-      # => :"zh-TW"
-
-      AcceptLanguage.negotiate("zh", [:zhx])
-      # => nil  (different language code, no hyphen boundary)
-
-  ## Wildcards and exclusions
-
-      # Wildcard matches any unmatched language
-      AcceptLanguage.negotiate("de, *;q=0.5", [:ja])
-      # => :ja
-
-      # q=0 excludes a language
-      AcceptLanguage.negotiate("*, en;q=0", [:en, :fr])
-      # => :fr
-
-  ## Concurrency safety
-
-  This function is pure: it takes immutable inputs and returns an immutable
-  value, with no side effects. It is safe to call concurrently from any
-  number of processes without coordination.
+  The complete behavior, including repeated ranges and the exact tie-breaking
+  rule, is defined in the
+  [specification](https://github.com/cyril/accept_language.ex/blob/main/SPECIFICATION.md)
+  shared with the
+  [Ruby implementation](https://github.com/cyril/accept_language.rb).
   """
 
   alias AcceptLanguage.Matcher
   alias AcceptLanguage.Parser
 
+  @typedoc """
+  A language tag supported by the application, such as `:en`, `:"pt-BR"` or
+  `"zh-Hant-TW"`.
+  """
+  @type langtag :: atom() | String.t()
+
   @doc """
-  Negotiates the best language match from an `Accept-Language` header value
-  and a list of available languages.
+  Returns the element of `available_langtags` that best matches the
+  `Accept-Language` header value `field`, or `nil` when none is acceptable.
 
-  Parses the header, validates and ranks language preferences, then applies
-  the Basic Filtering matching scheme defined in RFC 4647 Section 3.3.1
-  to find the optimal match.
+  `field` is the value of the header, or `nil` when the request has none. A
+  request may carry the header on several lines, which are to be joined with
+  commas: with Plug, pass
+  `Enum.join(Plug.Conn.get_req_header(conn, "accept-language"), ",")`.
 
-  ## Matching criteria (in priority order)
+  `available_langtags` lists the languages the application supports, as
+  atoms or strings. The result is one of its elements, exactly as given:
 
-    1. **Quality values** — Higher q-values indicate stronger preference
-    2. **Declaration order** — When q-values are equal, earlier declaration wins
-    3. **Prefix matching** — `en` matches `en-US`, `en-GB`, etc.
-    4. **Wildcards** — `*` matches any language not explicitly listed
-    5. **Exclusions** — `q=0` explicitly excludes a language
+      iex> AcceptLanguage.negotiate("EN-gb", ["en-GB", "fr"])
+      "en-GB"
 
-  Invalid language ranges or malformed quality values in the header are
-  silently ignored, allowing the function to handle real-world headers
-  that may not strictly conform to specifications.
+      iex> AcceptLanguage.negotiate("fr-CH, fr;q=0.9", [:fr, :"fr-CH"])
+      :"fr-CH"
 
-  The returned atom preserves the exact form passed in `available_langtags`.
-
-  ## Parameters
-
-    * `field` — The `Accept-Language` header value as a string, or `nil`
-      when the header is absent. Typically obtained via
-      `Plug.Conn.get_req_header(conn, "accept-language")`.
-    * `available_langtags` — List of atoms representing the languages your
-      application supports
-
-  ## Complexity
-
-  Time: O(n log n + p × a) where n = number of language entries,
-  p = preferred count, a = available count.
-  Space: O(n + a) for intermediate lists.
-
-  ## Examples
-
-      iex> AcceptLanguage.negotiate("da, en-GB;q=0.8, en;q=0.7", [:en, :da])
-      :da
-
-      iex> AcceptLanguage.negotiate("*, en;q=0", [:en, :fr])
-      :fr
-
-      iex> AcceptLanguage.negotiate("ja, zh", [:en, :fr])
-      nil
+      iex> AcceptLanguage.negotiate("de, *;q=0.5", [:ja])
+      :ja
 
       iex> AcceptLanguage.negotiate(nil, [:en, :fr])
       nil
 
-  """
-  @spec negotiate(String.t() | nil, [atom()]) :: atom() | nil
-  def negotiate(nil, _available_langtags), do: nil
+  Use `||` to fall back to a default language:
 
+      iex> AcceptLanguage.negotiate("ja", ["en", "fr"]) || "en"
+      "en"
+
+  ## Errors
+
+  The arguments are checked on every call, including when `field` is `nil`,
+  so that a misuse shows up on the first request:
+
+    * `ArgumentError` if `field` is neither a string nor `nil`
+    * `ArgumentError` if an element of `available_langtags` is neither an
+      atom nor a string, or is `nil`
+    * `FunctionClauseError` if `available_langtags` is not a list
+  """
+  @spec negotiate(String.t() | nil, [langtag()]) :: langtag() | nil
   def negotiate(field, available_langtags) when is_list(available_langtags) do
     field
     |> Parser.parse()

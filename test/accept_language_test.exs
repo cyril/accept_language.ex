@@ -3,268 +3,170 @@
 defmodule AcceptLanguageTest do
   use ExUnit.Case, async: true
 
-  # Integration tests for the AcceptLanguage module.
-  #
-  # These tests verify the complete parsing and matching flow as defined in:
-  # - RFC 7231 Section 5.3.5 (Accept-Language header)
-  # - RFC 7231 Section 5.3.1 (Quality values)
-  # - RFC 4647 Section 3.3.1 (Basic Filtering)
-  #
-  # See: https://www.rfc-editor.org/rfc/rfc7231#section-5.3.5
-  # See: https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1
+  doctest AcceptLanguage
 
-  # ---------------------------------------------------------------------------
-  # Absent or empty header
-  # ---------------------------------------------------------------------------
+  # The negotiation rules themselves are covered by the shared vectors (see
+  # `AcceptLanguage.VectorsTest`). This file covers what the vectors cannot
+  # express: an absent field, argument types, the two limits, and bytes that
+  # are not text.
 
-  describe "absent or empty header" do
-    test "nil input matches no languages" do
+  describe "absent field" do
+    test "returns nil" do
       assert AcceptLanguage.negotiate(nil, [:en, :fr]) == nil
-    end
-
-    test "empty string matches no languages" do
-      assert AcceptLanguage.negotiate("", [:en, :fr]) == nil
+      assert AcceptLanguage.negotiate(nil, ["en", "fr"]) == nil
+      assert AcceptLanguage.negotiate(nil, []) == nil
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # negotiate/2 without wildcards (ported from Ruby Parser#match specs)
-  # ---------------------------------------------------------------------------
-
-  describe "negotiate/2 without wildcards" do
-    @header "da, en-GB;q=0.8, en;q=0.7"
-
-    test "returns exact match" do
-      assert AcceptLanguage.negotiate(@header, [:"en-GB"]) == :"en-GB"
+  describe "result" do
+    test "is the available element itself, atom or string" do
+      assert AcceptLanguage.negotiate("en-gb", [:"en-GB"]) === :"en-GB"
+      assert AcceptLanguage.negotiate("en-gb", ["en-GB"]) === "en-GB"
+      assert AcceptLanguage.negotiate("EN-GB", ["en-gb"]) === "en-gb"
     end
 
-    test "returns prefix match with single option" do
-      assert AcceptLanguage.negotiate(@header, [:en]) == :en
+    test "comes from a list mixing atoms and strings" do
+      assert AcceptLanguage.negotiate("fr, en;q=0.5", [:en, "fr"]) === "fr"
+      assert AcceptLanguage.negotiate("fr;q=0.5, en", [:en, "fr"]) === :en
     end
 
-    test "returns best quality match with multiple options" do
-      assert AcceptLanguage.negotiate(@header, [:en, :"en-GB"]) == :"en-GB"
-    end
-
-    test "returns nil when no match is available" do
-      assert AcceptLanguage.negotiate(@header, [:fr]) == nil
+    test "is the first of two spellings of the same tag" do
+      assert AcceptLanguage.negotiate("en", ["en", :en]) === "en"
+      assert AcceptLanguage.negotiate("en", [:en, "en"]) === :en
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # negotiate/2 with wildcards (ported from Ruby Parser#match specs)
-  # ---------------------------------------------------------------------------
-
-  describe "negotiate/2 with wildcards" do
-    @header "fr, fr-CH;q=0.9, en;q=0.8, de;q=0.7, *;q=0.5"
-
-    test "returns preferred language" do
-      assert AcceptLanguage.negotiate(@header, [:fr]) == :fr
+  describe "argument types" do
+    test "raises ArgumentError when the field is neither a string nor nil" do
+      for field <- [42, :en, ["en"], ~c"en", %{}, 1.0, <<1::size(3)>>] do
+        assert_raise ArgumentError, ~r/field must be a string or nil/, fn ->
+          AcceptLanguage.negotiate(field, [:en])
+        end
+      end
     end
 
-    test "returns wildcard match when only unmatched language is available" do
-      assert AcceptLanguage.negotiate(@header, [:ja]) == :ja
+    test "raises ArgumentError when an available tag is neither an atom nor a string" do
+      for langtag <- [42, nil, ~c"en", {:en}, %{}] do
+        assert_raise ArgumentError, ~r/language tag must be an atom or a string/, fn ->
+          AcceptLanguage.negotiate("en", [:en, langtag])
+        end
+      end
     end
 
-    test "returns specific match over wildcard" do
-      assert AcceptLanguage.negotiate(@header, [:ja, :fr]) == :fr
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: RFC 7231 Section 5.3.5 example
-  # ---------------------------------------------------------------------------
-
-  describe "RFC 7231 Section 5.3.5 example" do
-    # "da, en-gb;q=0.8, en;q=0.7"
-    # "I prefer Danish, but will accept British English and other types of English."
-    @header "da, en-gb;q=0.8, en;q=0.7"
-
-    test "prefers Danish when available" do
-      assert AcceptLanguage.negotiate(@header, [:da, :en, :"en-GB"]) == :da
+    test "checks the available tags whatever the field" do
+      for field <- [nil, "", "*;q=0", "fr", String.duplicate("a", 5000)] do
+        assert_raise ArgumentError, fn -> AcceptLanguage.negotiate(field, [:fr, 42]) end
+      end
     end
 
-    test "falls back to British English when Danish is unavailable" do
-      assert AcceptLanguage.negotiate(@header, [:en, :"en-GB"]) == :"en-GB"
-    end
-
-    test "falls back to English when neither Danish nor British English is available" do
-      assert AcceptLanguage.negotiate(@header, [:en, :fr]) == :en
-    end
-
-    test "returns nil when no preferred language is available" do
-      assert AcceptLanguage.negotiate(@header, [:fr, :de]) == nil
+    test "raises FunctionClauseError when the available tags are not a list" do
+      for available <- [:en, "en", nil, %{}, {:en, :fr}] do
+        assert_raise FunctionClauseError, fn -> AcceptLanguage.negotiate("en", available) end
+        assert_raise FunctionClauseError, fn -> AcceptLanguage.negotiate(nil, available) end
+      end
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Integration: wildcard and exclusion
-  # ---------------------------------------------------------------------------
+  describe "field size limit" do
+    # "en" followed by commas: empty elements are ignored, whatever their number.
+    defp field_of(size), do: "en" <> String.duplicate(",", size - 2)
 
-  describe "wildcard and exclusion" do
-    # "*, en;q=0" means "any language except English"
-    @header "*, en;q=0"
-
-    test "accepts any language except English" do
-      assert AcceptLanguage.negotiate(@header, [:fr]) == :fr
+    test "a field of 4096 bytes is parsed" do
+      assert byte_size(field_of(4096)) == 4096
+      assert AcceptLanguage.negotiate(field_of(4096), [:en]) == :en
     end
 
-    test "rejects English" do
-      assert AcceptLanguage.negotiate(@header, [:en]) == nil
+    test "a field of 4097 bytes is treated as absent" do
+      assert byte_size(field_of(4097)) == 4097
+      assert AcceptLanguage.negotiate(field_of(4097), [:en]) == nil
     end
 
-    test "rejects English variants via prefix matching" do
-      assert AcceptLanguage.negotiate(@header, [:"en-US", :"en-GB"]) == nil
-    end
-
-    test "prefers non-English when both are available" do
-      assert AcceptLanguage.negotiate(@header, [:en, :fr, :de]) == :fr
+    test "a very large field is treated as absent" do
+      assert AcceptLanguage.negotiate(String.duplicate("en,", 1_000_000), [:en]) == nil
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Integration: script subtags
-  # ---------------------------------------------------------------------------
+  describe "element limit" do
+    # 49 distinct valid ranges: "aa-a", "aa-b", ...
+    @filler Enum.map_join(1..49, ",", &"aa-#{Integer.to_string(&1, 36)}")
 
-  describe "script subtags" do
-    # Chinese with script subtags for Traditional vs Simplified
-    @header "zh-Hant, zh-Hans;q=0.9, zh;q=0.8"
-
-    test "prefers Traditional Chinese" do
-      assert AcceptLanguage.negotiate(@header, [:"zh-Hant-TW", :"zh-Hans-CN"]) == :"zh-Hant-TW"
+    test "the 50th element is considered" do
+      assert AcceptLanguage.negotiate(@filler <> ",fr", [:fr]) == :fr
     end
 
-    test "falls back to Simplified Chinese" do
-      assert AcceptLanguage.negotiate(@header, [:"zh-Hans-CN", :zh]) == :"zh-Hans-CN"
+    test "the 51st element is ignored" do
+      assert AcceptLanguage.negotiate(@filler <> ",en,fr", [:fr]) == nil
+      assert AcceptLanguage.negotiate(@filler <> ",en,fr", [:fr, :en]) == :en
     end
 
-    test "falls back to generic Chinese" do
-      assert AcceptLanguage.negotiate(@header, [:zh, :en]) == :zh
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: variant subtags
-  # ---------------------------------------------------------------------------
-
-  describe "variant subtags" do
-    # German orthography variants
-    @header "de-1996, de;q=0.9"
-
-    test "prefers 1996 orthography" do
-      assert AcceptLanguage.negotiate(@header, [:"de-CH-1996", :"de-CH"]) == :"de-CH-1996"
+    test "the first elements are the ones that are kept" do
+      assert AcceptLanguage.negotiate("fr," <> @filler <> ",en", [:en, :fr]) == :fr
     end
 
-    test "falls back to generic German" do
-      assert AcceptLanguage.negotiate(@header, [:"de-AT", :"de-CH"]) == :"de-AT"
+    test "an invalid element counts toward the limit" do
+      assert AcceptLanguage.negotiate("123," <> @filler <> ",fr", [:fr]) == nil
+    end
+
+    test "an empty element does not count toward the limit" do
+      assert AcceptLanguage.negotiate(", ,\t," <> @filler <> ",fr", [:fr]) == :fr
+    end
+
+    test "a repeated range counts each time" do
+      assert AcceptLanguage.negotiate(String.duplicate("en,", 50) <> "fr", [:fr]) == nil
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # Integration: quality value ordering
-  # ---------------------------------------------------------------------------
-
-  describe "quality value ordering" do
-    test "respects quality value ordering" do
-      assert AcceptLanguage.negotiate("fr;q=0.7, en;q=0.8, de;q=0.9", [:fr, :en, :de]) == :de
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: declaration order tie-breaking
-  # ---------------------------------------------------------------------------
-
-  describe "declaration order tie-breaking" do
-    # When quality values are equal, declaration order wins
-    test "prefers first declared language when qualities are equal" do
-      assert AcceptLanguage.negotiate("en;q=0.8, fr;q=0.8, de;q=0.8", [:de, :fr, :en]) == :en
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: case-insensitive matching
-  # ---------------------------------------------------------------------------
-
-  describe "case-insensitive matching" do
-    @header "EN-US"
-
-    test "matches regardless of case" do
-      assert AcceptLanguage.negotiate(@header, [:"en-us"]) == :"en-us"
+  describe "bytes that are not text" do
+    test "an element that is not valid UTF-8 is ignored, the others are used" do
+      assert AcceptLanguage.negotiate("en, \xFF", [:en]) == :en
+      assert AcceptLanguage.negotiate(<<0xFF, ", en">>, [:en]) == :en
+      assert AcceptLanguage.negotiate(<<"en", 0xFF>>, [:en]) == nil
+      assert AcceptLanguage.negotiate(<<0xC3, 0x28>>, [:en]) == nil
     end
 
-    test "preserves the case of available language tags" do
-      assert AcceptLanguage.negotiate(@header, [:"en-US"]) == :"en-US"
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: prefix matching
-  # ---------------------------------------------------------------------------
-
-  describe "prefix matching" do
-    # RFC 4647 Section 3.3.1
-    @header "en"
-
-    test "matches exact tag" do
-      assert AcceptLanguage.negotiate(@header, [:en]) == :en
+    test "control characters are not whitespace" do
+      for byte <- [0x00, ?\n, ?\r, 0x0B, 0x0C, 0x1F, 0x7F] do
+        assert AcceptLanguage.negotiate(<<"en", byte>>, [:en]) == nil
+        assert AcceptLanguage.negotiate(<<byte, "en">>, [:en]) == nil
+        assert AcceptLanguage.negotiate(<<"en;q=0.5", byte>>, [:en]) == nil
+      end
     end
 
-    test "matches via prefix" do
-      assert AcceptLanguage.negotiate(@header, [:"en-US"]) == :"en-US"
+    test "Unicode whitespace is not whitespace" do
+      for space <- ["\u00A0", "\u2003", "\u3000", "\uFEFF"] do
+        assert AcceptLanguage.negotiate(space <> "en", [:en]) == nil
+        assert AcceptLanguage.negotiate("en" <> space, [:en]) == nil
+      end
     end
 
-    test "does not match different language with similar prefix" do
-      assert AcceptLanguage.negotiate(@header, [:eng]) == nil
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Integration: real-world browser headers
-  # ---------------------------------------------------------------------------
-
-  describe "real-world browser headers" do
-    test "Chrome on macOS (US)" do
-      assert AcceptLanguage.negotiate("en-US,en;q=0.9", [:"en-US", :"en-GB", :en]) == :"en-US"
+    test "non-ASCII letters are not folded to ASCII" do
+      # U+212A KELVIN SIGN and U+017F LATIN SMALL LETTER LONG S lowercase or
+      # case-fold to "k" and "s" under Unicode rules.
+      assert AcceptLanguage.negotiate("\u212A", [:k]) == nil
+      assert AcceptLanguage.negotiate("s", ["\u017F"]) == nil
+      assert AcceptLanguage.negotiate("k", ["\u212A"]) == nil
+      assert AcceptLanguage.negotiate("s, k", [:"\u017F", :"\u212A"]) == nil
     end
 
-    test "Firefox with multiple languages — prefers French (France)" do
-      result =
-        AcceptLanguage.negotiate(
-          "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-          [:en, :fr, :"fr-FR", :"en-US"]
-        )
-
-      assert result == :"fr-FR"
+    test "an available tag that is not valid UTF-8 only matches the wildcard" do
+      assert AcceptLanguage.negotiate("en", [<<0xFF>>]) == nil
+      assert AcceptLanguage.negotiate("*", [<<0xFF>>]) == <<0xFF>>
     end
 
-    test "Firefox with multiple languages — falls back appropriately" do
-      result =
-        AcceptLanguage.negotiate(
-          "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
-          [:en, :"en-US"]
-        )
+    test "no binary makes negotiation raise" do
+      :rand.seed(:exsss, {1, 2, 3})
+      alphabet = ~c"enfr-*;q=01.,, \t" ++ [0x00, 0xFF, ?\n, ?E, ?Q]
 
-      assert result == :"en-US"
-    end
+      for _ <- 1..2_000 do
+        field = for _ <- 1..:rand.uniform(40), into: <<>>, do: <<Enum.random(alphabet)>>
 
-    test "Safari with Chinese variants — prefers Taiwan Chinese" do
-      result =
-        AcceptLanguage.negotiate(
-          "zh-TW,zh-Hant;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6",
-          [:"zh-TW", :"zh-CN", :en]
-        )
-
-      assert result == :"zh-TW"
-    end
-
-    test "Safari with Chinese variants — falls back to Traditional Chinese" do
-      result =
-        AcceptLanguage.negotiate(
-          "zh-TW,zh-Hant;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6",
-          [:"zh-Hant-HK", :"zh-Hans-CN", :en]
-        )
-
-      assert result == :"zh-Hant-HK"
+        assert AcceptLanguage.negotiate(field, [:en, "fr", :"en-US"]) in [
+                 nil,
+                 :en,
+                 "fr",
+                 :"en-US"
+               ]
+      end
     end
   end
 end
